@@ -17,6 +17,7 @@ type HandlerContext struct {
 	Notifications *NotificationHub
 	Images        *ImageCache
 	Prefetch      *ImagePrefetcher
+	PeerImages    *PeerImageStore
 }
 
 func NewServer(config *Config) *echo.Echo {
@@ -39,12 +40,14 @@ func NewServer(config *Config) *echo.Echo {
 
 	ipBanList := NewIPBanList(db)
 	hub := NewNotificationHub(db, config.Region)
+	imagesCache := NewImageCache(config.ImageCacheDir)
 	handlerContext := &HandlerContext{
 		DB:            db,
 		Config:        config,
 		IPBans:        ipBanList,
 		Notifications: hub,
-		Images:        NewImageCache(config.ImageCacheDir),
+		Images:        imagesCache,
+		PeerImages:    NewPeerImageStoreFromEnv(imagesCache),
 	}
 	handlerContext.Prefetch = NewImagePrefetcher(db, handlerContext.Images)
 
@@ -117,6 +120,7 @@ func NewServer(config *Config) *echo.Echo {
 	e.GET("/api/posts/:postId/realmojis", getRealMojisHandler(handlerContext), SessionMiddleware(handlerContext, true), RegionMiddleware(handlerContext))
 	e.DELETE("/api/realmojis/:realMojiId", deleteRealMojiHandler(handlerContext), SessionMiddleware(handlerContext, true), RegionMiddleware(handlerContext))
 	e.GET("/api/images/:imageId", getImageHandler(handlerContext))
+	e.GET("/_internal/images/:imageId", internalImageHandler(handlerContext))
 	e.GET("/api/notifications", getNotificationsHandler(handlerContext), SessionMiddleware(handlerContext, true), RegionMiddleware(handlerContext))
 	e.POST("/api/friend-requests", createFriendRequestHandler(handlerContext), SessionMiddleware(handlerContext, true), RegionMiddleware(handlerContext))
 	e.POST("/api/friend-requests/:requestId/:action", transitionFriendRequestHandler(handlerContext), SessionMiddleware(handlerContext, true), RegionMiddleware(handlerContext))

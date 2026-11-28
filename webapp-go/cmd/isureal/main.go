@@ -5,8 +5,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime/debug"
 
 	"example.com/isureal-company/isureal"
+	"example.com/isureal-company/isureal/smr"
 )
 
 // 2026-09-23
@@ -14,6 +16,18 @@ import (
 const defaultSocketPath = "/home/isucon/webapp/isureal.sock"
 
 func main() {
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(400)
+	}
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(3 << 30) // 3 GiB soft memory limit
+	}
+	if os.Getenv("ISUREAL_SMR_MODE") == "1" || os.Getenv("ISUREAL_PACK_DIR") != "" {
+		if err := smr.RunFromEnv(); err != nil {
+			panic("failed to start SMR server: " + err.Error())
+		}
+		return
+	}
 	config := isureal.ConfigFromEnv()
 	server := isureal.NewServer(config)
 	// nginx connects through a Unix domain socket; TCP :8080 stays available as a fallback.

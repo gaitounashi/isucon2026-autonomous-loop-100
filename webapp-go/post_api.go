@@ -1,11 +1,9 @@
 package isureal
 
 import (
-	"bytes"
 	"database/sql"
 	"errors"
 	"fmt"
-	"image/jpeg"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -75,6 +73,10 @@ type createPostResult struct {
 
 func createPostHandler(h *HandlerContext) echo.HandlerFunc {
 	return func(c *echo.Context) error {
+		if c.Request().ContentLength > MaxUploadBodyBytes+(1<<20) {
+			c.Request().Close = true
+			return NewAPIError(http.StatusRequestEntityTooLarge, "request_entity_too_large")
+		}
 		var input createPostRequest
 		if err := c.Bind(&input); err != nil {
 			return err
@@ -99,15 +101,14 @@ func createPostHandler(h *HandlerContext) echo.HandlerFunc {
 			return err
 		}
 		defer imageFile.Close()
-		imageData, err := io.ReadAll(imageFile)
+		imageData, err := io.ReadAll(io.LimitReader(imageFile, MaxUploadBodyBytes+1))
 		if err != nil {
 			return err
 		}
-		cfg, err := jpeg.DecodeConfig(bytes.NewReader(imageData))
-		if err != nil {
-			return NewAPIError(http.StatusBadRequest, "invalid_post")
+		if len(imageData) > MaxUploadBodyBytes {
+			return NewAPIError(http.StatusRequestEntityTooLarge, "request_entity_too_large")
 		}
-		if cfg.Width > 4096 || cfg.Height > 4096 {
+		if valid, tooLarge := CheckJPEGHeaderAndDimensions(imageData, 4096); !valid || tooLarge {
 			return NewAPIError(http.StatusBadRequest, "invalid_post")
 		}
 
@@ -116,9 +117,15 @@ func createPostHandler(h *HandlerContext) echo.HandlerFunc {
 		imageID := newUUID()
 		postID := newUUID()
 		postedAt := time.Now().UTC()
+		h.Images.Put(imageID, postedAt, imageData)
 		h.Prefetch.MarkLocal(imageID)
 		defer h.Prefetch.UnmarkLocal(imageID)
 		metaGen := imageMetaCacheGeneration()
+
+		dbImagePayload := imageData
+		if h.PeerImages != nil && h.PeerImages.SkipDBWrite() {
+			dbImagePayload = []byte{}
+		}
 
 		var res createPostResult
 		if err := h.DB.GetContext(ctx, &res, `
@@ -130,8 +137,9 @@ func createPostHandler(h *HandlerContext) echo.HandlerFunc {
 			       out_author_bio, out_author_profile_image_id, out_author_region,
 			       out_author_account_type, out_author_status
 			FROM isureal_create_post($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-		`, postID, userID, imageID, imageData, input.Caption, input.Visibility,
+		`, postID, userID, imageID, dbImagePayload, input.Caption, input.Visibility,
 			location.Kind, location.Latitude, location.Longitude, location.Locality, postedAt); err != nil {
+			h.Images.Delete(imageID, postedAt)
 			return err
 		}
 

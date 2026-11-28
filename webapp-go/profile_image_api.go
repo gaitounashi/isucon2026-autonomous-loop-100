@@ -1,10 +1,7 @@
 package isureal
 
 import (
-	"bytes"
 	"fmt"
-	"image/jpeg"
-	"io"
 	"net/http"
 	"time"
 
@@ -22,16 +19,26 @@ func putProfileImageHandler(h *HandlerContext) echo.HandlerFunc {
 		if c.Request().Header.Get("Content-Type") != "image/jpeg" {
 			return NewAPIError(http.StatusUnsupportedMediaType, "unsupported_media_type")
 		}
-		data, err := io.ReadAll(c.Request().Body)
+		data, valid, dimTooLarge, payloadTooBig, err := ReadBoundedProfileJPEG(
+			c.Request().Body,
+			c.Request().ContentLength,
+			MaxUploadBodyBytes,
+			512,
+		)
 		if err != nil {
 			return err
 		}
-		img, err := jpeg.Decode(bytes.NewReader(data))
-		if err != nil {
+		if payloadTooBig {
+			c.Request().Close = true
+			return NewAPIError(http.StatusRequestEntityTooLarge, "request_entity_too_large")
+		}
+		if !valid {
 			c.Set("abuse", "invalid_image")
+			c.Request().Close = true
 			return NewAPIError(http.StatusBadRequest, "invalid_profile_image")
 		}
-		if img.Bounds().Dx() > 512 || img.Bounds().Dy() > 512 {
+		if dimTooLarge {
+			c.Request().Close = true
 			return NewAPIError(http.StatusBadRequest, "invalid_profile_image")
 		}
 
@@ -39,14 +46,21 @@ func putProfileImageHandler(h *HandlerContext) echo.HandlerFunc {
 		userID := GetSession(c).UserID
 		imageID := newUUID()
 		now := time.Now().UTC()
+		h.Images.Put(imageID, now, data)
 		h.Prefetch.MarkLocal(imageID)
 		defer h.Prefetch.UnmarkLocal(imageID)
+
+		dbImagePayload := data
+		if h.PeerImages != nil && h.PeerImages.SkipDBWrite() {
+			dbImagePayload = []byte{}
+		}
 
 		var res profileImageResult
 		if err := h.DB.GetContext(ctx, &res, `
 			SELECT status, old_image_id, old_created_at
 			FROM isureal_put_profile_image($1, $2, $3, $4, $5)
-		`, userID, imageID, data, now, imageInitBoundary); err != nil {
+		`, userID, imageID, dbImagePayload, now, imageInitBoundary); err != nil {
+			h.Images.Delete(imageID, now)
 			return err
 		}
 
@@ -54,13 +68,14 @@ func putProfileImageHandler(h *HandlerContext) echo.HandlerFunc {
 		case "ok":
 			// proceed
 		case "account_not_found":
+			h.Images.Delete(imageID, now)
 			return NewAPIError(http.StatusNotFound, "account_not_found")
 		default:
+			h.Images.Delete(imageID, now)
 			return fmt.Errorf("unexpected profile image status: %s", res.Status)
 		}
 
 		InvalidateSessionsForUser(userID) // also drops this user's image meta (old profile image)
-		h.Images.Put(imageID, now, data)
 		if key := GetSession(c).User.ImageKey; len(key) > 0 {
 			setCachedImageMeta(imageID, cachedImageMeta{OwnerUserID: userID, SigningKey: key, MediaType: "image/jpeg", CreatedAt: now}, imageMetaCacheGeneration())
 		}

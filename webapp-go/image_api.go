@@ -126,6 +126,11 @@ func getImageHandler(h *HandlerContext) echo.HandlerFunc {
 			return c.Blob(http.StatusOK, mediaType, preloaded)
 		}
 		data, err := h.Images.GetOrLoad(ctx, input.ImageID, createdAt, func(loadCtx context.Context) ([]byte, error) {
+			if h.PeerImages != nil && h.PeerImages.Enabled() {
+				if peerBytes, pErr := h.PeerImages.FetchFromPeers(loadCtx, input.ImageID); pErr == nil && len(peerBytes) > 0 {
+					return peerBytes, nil
+				}
+			}
 			var raw []byte
 			if createdAt.Before(imageInitBoundary) {
 				if err := h.DB.GetContext(loadCtx, &raw, `SELECT data FROM image_objects WHERE id = $1 AND created_at = $2`, input.ImageID, createdAt); err != nil {
@@ -135,6 +140,9 @@ func getImageHandler(h *HandlerContext) echo.HandlerFunc {
 				if err := h.DB.GetContext(loadCtx, &raw, `SELECT data FROM active_image_objects WHERE id = $1`, input.ImageID); err != nil {
 					return nil, err
 				}
+			}
+			if len(raw) == 0 && h.PeerImages != nil && h.PeerImages.Enabled() {
+				return h.PeerImages.FetchFromPeers(loadCtx, input.ImageID)
 			}
 			return raw, nil
 		})

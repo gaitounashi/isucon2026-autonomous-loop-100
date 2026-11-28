@@ -1251,6 +1251,11 @@ if __name__ == "__main__":
     diag_parser.add_argument("ids", nargs="+")
 
     subparsers.add_parser("dashboard", help="regenerate dashboard.html from history")
+    subparsers.add_parser("critic", help="audit experiment history and update .isucon/plateau-ledger.md")
+
+    off_parser = subparsers.add_parser("eval-official", help="run official 4-node SMR benchmark (60s default)")
+    off_parser.add_argument("--duration", type=int, default=60)
+    off_parser.add_argument("--seed", type=int, default=42)
 
     set_base_parser = subparsers.add_parser("set-baseline")
     set_base_parser.add_argument("score", type=int, help="Set baseline score")
@@ -1266,6 +1271,13 @@ if __name__ == "__main__":
     elif args.command == "dashboard":
         import experiment as ex
         ex.refresh_dashboard()
+    elif args.command == "critic":
+        from hootl_v2 import update_plateau_ledger
+        is_plat, path = update_plateau_ledger()
+        print(f"[+] Critic audit written to {path} (plateau={is_plat})")
+    elif args.command == "eval-official":
+        from hootl_v2 import cmd_bench
+        sys.exit(cmd_bench(duration=args.duration, users=8, seed=args.seed, wan_ms=50))
     elif args.command == "set-baseline":
         set_current_baseline(args.score)
         print(f"[+] Baseline set to {args.score:,} pts")

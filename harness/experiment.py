@@ -55,6 +55,25 @@ def _run(cmd: list[str], cwd: Path = REPO_ROOT) -> tuple[int, str, str]:
 # ------------------------------------------------------------------------------
 # ビルド
 # ------------------------------------------------------------------------------
+def warmup_exe(exe: Path, port: int = 8098) -> None:
+    """新規ビルド直後の .exe に対する Windows Defender 初期スキャンノイズを測定前に完了させる"""
+    import urllib.request
+    if not exe.exists():
+        return
+    p = subprocess.Popen([str(exe), "-port", str(port), "-region", "europe1"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.35)
+        for _ in range(3):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/feed/public", timeout=1.0).read()
+            except Exception:
+                time.sleep(0.1)
+    finally:
+        p.terminate()
+        p.wait()
+
+
 def build_head_base() -> tuple[bool, str]:
     """HEAD の arena/node_server.go を一時ファイルに取り出し、比較用 A バイナリをビルド"""
     TMP_DIR.mkdir(exist_ok=True)
@@ -64,6 +83,9 @@ def build_head_base() -> tuple[bool, str]:
     tmp_src = TMP_DIR / "head_node_server.go"
     tmp_src.write_text(src, encoding="utf-8")
     code, out, err = _run([_go_bin(), "build", "-o", str(BASE_EXE), str(tmp_src)], cwd=WEBAPP_DIR)
+    if code == 0:
+        warmup_exe(BASE_EXE, port=8098)
+        warmup_exe(CAND_EXE, port=8099)
     return code == 0, err + out
 
 

@@ -1,10 +1,8 @@
 package isureal
 
 import (
-	"bytes"
 	"database/sql"
 	"fmt"
-	"image/jpeg"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -71,15 +69,14 @@ func replaceRealMojiHandler(h *HandlerContext) echo.HandlerFunc {
 			return err
 		}
 		defer file.Close()
-		data, err := io.ReadAll(file)
+		data, err := io.ReadAll(io.LimitReader(file, MaxUploadBodyBytes+1))
 		if err != nil {
 			return err
 		}
-		cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
-		if err != nil {
-			return NewAPIError(http.StatusBadRequest, "invalid_realmoji")
+		if len(data) > MaxUploadBodyBytes {
+			return NewAPIError(http.StatusRequestEntityTooLarge, "request_entity_too_large")
 		}
-		if cfg.Width > 512 || cfg.Height > 512 {
+		if valid, tooLarge := CheckJPEGHeaderAndDimensions(data, 512); !valid || tooLarge {
 			return NewAPIError(http.StatusBadRequest, "invalid_realmoji")
 		}
 
@@ -87,9 +84,15 @@ func replaceRealMojiHandler(h *HandlerContext) echo.HandlerFunc {
 		actor := GetSession(c).UserID
 		imageID := newUUID()
 		now := time.Now().UTC()
+		h.Images.Put(imageID, now, data)
 		h.Prefetch.MarkLocal(imageID)
 		defer h.Prefetch.UnmarkLocal(imageID)
 		reactionID := newUUID()
+
+		dbImagePayload := data
+		if h.PeerImages != nil && h.PeerImages.SkipDBWrite() {
+			dbImagePayload = []byte{}
+		}
 
 		var res replaceRealMojiResult
 		if err := h.DB.GetContext(ctx, &res, `
@@ -97,7 +100,8 @@ func replaceRealMojiHandler(h *HandlerContext) echo.HandlerFunc {
 			       reactor_secret_key_hash, reactor_display_name, reactor_bio, reactor_profile_image_id,
 			       reactor_region, reactor_account_type, reactor_status
 			FROM isureal_replace_realmoji($1, $2, $3, $4, $5, $6, $7)
-		`, input.PostID, actor, input.ReactionType, reactionID, imageID, data, now); err != nil {
+		`, input.PostID, actor, input.ReactionType, reactionID, imageID, dbImagePayload, now); err != nil {
+			h.Images.Delete(imageID, now)
 			return err
 		}
 
