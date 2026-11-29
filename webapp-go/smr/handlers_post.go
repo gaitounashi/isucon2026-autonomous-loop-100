@@ -1080,6 +1080,18 @@ type exportEntry struct {
 	crc    uint32
 }
 
+func appendSixDigits(b []byte, n int) []byte {
+	if n < 0 || n > 999999 {
+		return strconv.AppendInt(b, int64(n), 10)
+	}
+	var d [6]byte
+	for i := 5; i >= 0; i-- {
+		d[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return append(b, d[:]...)
+}
+
 func (a *App) exportPostsHandler(c *echo.Context, s *session) error {
 	st := a.st
 	u := s.user
@@ -1090,7 +1102,7 @@ func (a *App) exportPostsHandler(c *echo.Context, s *session) error {
 	count := 0
 	addManifest := func() {
 		r.raw(`,"imagePath":"images/`)
-		r.b = append(r.b, fmt.Sprintf("%06d", count+1)...)
+		r.b = appendSixDigits(r.b, count+1)
 		r.raw(`.jpg"}`)
 		count++
 	}
@@ -1151,7 +1163,7 @@ func (a *App) exportPostsHandler(c *echo.Context, s *session) error {
 	}
 	var bulk []byte
 	var bulkBuf *[]byte
-	if hi > lo && hi-lo <= exportBulkMax && hi <= a.pack.imageFileSz {
+	if len(a.pack.ImageData) == 0 && hi > lo && hi-lo <= exportBulkMax && hi <= a.pack.imageFileSz {
 		bulkBuf = exportBulkPool.Get().(*[]byte)
 		defer exportBulkPool.Put(bulkBuf)
 		if uint64(cap(*bulkBuf)) < hi-lo {
@@ -1163,17 +1175,26 @@ func (a *App) exportPostsHandler(c *echo.Context, s *session) error {
 		}
 	}
 	var imgBuf []byte
+	var nameBuf [24]byte
 	for i := range entries {
 		e := &entries[i]
-		name := "images/" + fmt.Sprintf("%06d", i+1) + ".jpg"
+		nb := append(nameBuf[:0], "images/"...)
+		nb = appendSixDigits(nb, i+1)
+		nb = append(nb, ".jpg"...)
 		w, err := writer.CreateRaw(&zip.FileHeader{
-			Name: name, Method: zip.Store, CRC32: e.crc,
+			Name: string(nb), Method: zip.Store, CRC32: e.crc,
 			CompressedSize64: uint64(e.length), UncompressedSize64: uint64(e.length),
 		})
 		if err != nil {
 			return err
 		}
 		if e.hist != nil {
+			if sl, ok := a.pack.SliceImage(e.hist); ok {
+				if _, err := w.Write(sl); err != nil {
+					return err
+				}
+				continue
+			}
 			if bulk != nil {
 				if _, err := w.Write(bulk[e.hist.Off-lo : e.hist.Off-lo+uint64(e.hist.Len)]); err != nil {
 					return err
@@ -1189,13 +1210,11 @@ func (a *App) exportPostsHandler(c *echo.Context, s *session) error {
 			}
 			continue
 		}
-		f, err := a.imgs.Open(e.id, e.origin)
+		data, err := a.imgs.GetBytes(e.id, e.origin)
 		if err != nil {
 			return err
 		}
-		_, err = io.Copy(w, f)
-		f.Close()
-		if err != nil {
+		if _, err := w.Write(data); err != nil {
 			return err
 		}
 	}
@@ -1221,3 +1240,4 @@ func (a *App) exportPostsHandler(c *echo.Context, s *session) error {
 
 var _ = json.Marshal
 var _ = os.Open
+var _ = fmt.Sprint

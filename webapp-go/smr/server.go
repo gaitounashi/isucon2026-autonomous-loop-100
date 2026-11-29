@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/pprof"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -97,6 +99,42 @@ func (a *App) dispatchWindow(w *Window, subs []*sseSub) {
 	}()
 }
 
+type fastAcceptListener struct {
+	net.Listener
+	ch chan net.Conn
+}
+
+func listenFastHTTP(addr string) (net.Listener, error) {
+	rawLn, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	fl := &fastAcceptListener{Listener: rawLn, ch: make(chan net.Conn, 4096)}
+	go func() {
+		runtime.LockOSThread()
+		for {
+			c, err := rawLn.Accept()
+			if err != nil {
+				close(fl.ch)
+				return
+			}
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetNoDelay(true)
+			}
+			fl.ch <- c
+		}
+	}()
+	return fl, nil
+}
+
+func (fl *fastAcceptListener) Accept() (net.Conn, error) {
+	c, ok := <-fl.ch
+	if !ok {
+		return nil, net.ErrClosed
+	}
+	return c, nil
+}
+
 func (a *App) Run() error {
 	go a.pack.Warm(a.cfg.PackDir)
 	a.repl.Start()
@@ -107,15 +145,34 @@ func (a *App) Run() error {
 		mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
 		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
-		if a.cfg.InternalAddr == "" || a.cfg.InternalAddr == "off" { return }; srv := &http.Server{Addr: a.cfg.InternalAddr, Handler: mux}
+		if a.cfg.InternalAddr == "" || a.cfg.InternalAddr == "off" {
+			return
+		}
+		srv := &http.Server{Addr: a.cfg.InternalAddr, Handler: mux}
 		log.Println(srv.ListenAndServe())
 	}()
 	var handler http.Handler = a
 	if a.cfg.AccessLog != "" {
 		handler = newAccessLogger(a, a.cfg.AccessLog)
 	}
-	srv := &http.Server{Addr: a.cfg.HTTPAddr, Handler: handler, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 300 * time.Second}
-	return srv.ListenAndServe()
+	addrs := strings.Split(a.cfg.HTTPAddr, ",")
+	srv := &http.Server{Addr: strings.TrimSpace(addrs[0]), Handler: handler, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 300 * time.Second}
+	for _, rawAddr := range addrs[1:] {
+		extraAddr := strings.TrimSpace(rawAddr)
+		if extraAddr == "" {
+			continue
+		}
+		extraLn, err := listenFastHTTP(extraAddr)
+		if err != nil {
+			return err
+		}
+		go srv.Serve(extraLn)
+	}
+	ln, err := listenFastHTTP(strings.TrimSpace(addrs[0]))
+	if err != nil {
+		return err
+	}
+	return srv.Serve(ln)
 }
 
 const maxBodyBytes = 32 << 20
@@ -343,6 +400,18 @@ func writeJSON(c *echo.Context, status int, body []byte) error {
 var noStore = []string{"no-store"}
 var imageJPEG = []string{"image/jpeg"}
 
+func isCanonicalPosInt(s string) bool {
+	if len(s) == 0 || s[0] < '1' || s[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *App) serveImage(w http.ResponseWriter, r *http.Request, idStr string) {
 	h := w.Header()
 	h["Cache-Control"] = noStore
@@ -352,12 +421,12 @@ func (a *App) serveImage(w http.ResponseWriter, r *http.Request, idStr string) {
 		return
 	}
 	expStr, sigStr, ok := parseImageQuery(r.URL.RawQuery)
-	if !ok {
+	if !ok || !isCanonicalPosInt(expStr) {
 		writeError(w, http.StatusForbidden, "image_forbidden")
 		return
 	}
 	exp, err := strconv.ParseInt(expStr, 10, 64)
-	if err != nil || strconv.FormatInt(exp, 10) != expStr || exp <= time.Now().Unix() {
+	if err != nil || exp <= time.Now().Unix() {
 		writeError(w, http.StatusForbidden, "image_forbidden")
 		return
 	}
@@ -366,7 +435,9 @@ func (a *App) serveImage(w http.ResponseWriter, r *http.Request, idStr string) {
 		writeError(w, http.StatusForbidden, "image_forbidden")
 		return
 	}
-	if n, err := base64.RawURLEncoding.Strict().Decode(sig[:], []byte(sigStr)); err != nil || n != 32 {
+	var sigRaw [43]byte
+	copy(sigRaw[:], sigStr)
+	if n, err := base64.RawURLEncoding.Strict().Decode(sig[:], sigRaw[:]); err != nil || n != 32 {
 		writeError(w, http.StatusForbidden, "image_forbidden")
 		return
 	}
@@ -459,6 +530,11 @@ func (a *App) serveImage(w http.ResponseWriter, r *http.Request, idStr string) {
 	}
 	h["Content-Type"] = imageJPEG
 	if hist != nil {
+		if sl, ok := a.pack.SliceImage(hist); ok {
+			h["Content-Length"] = []string{strconv.Itoa(len(sl))}
+			w.Write(sl)
+			return
+		}
 		bp := getBuf()
 		data, err := a.imgs.ReadHist(hist, (*bp)[:0])
 		if err != nil {
@@ -473,16 +549,16 @@ func (a *App) serveImage(w http.ResponseWriter, r *http.Request, idStr string) {
 		putBuf(bp)
 		return
 	}
-	f, err := a.imgs.Open(id, origin)
+	data, err := a.imgs.GetBytes(id, origin)
 	if err != nil {
 		log.Printf("failed to open image %s: %v", idStr, err)
 		delete(h, "Content-Type")
 		writeError(w, http.StatusInternalServerError, "image_unavailable")
 		return
 	}
-	defer f.Close()
-	h["Content-Length"] = []string{strconv.FormatUint(uint64(length), 10)}
-	io.Copy(w, f)
+	_ = length
+	h["Content-Length"] = []string{strconv.Itoa(len(data))}
+	w.Write(data)
 }
 
 // parseImageQuery は exp と sig がそれぞれ1回ずつあることを確かめて取り出す。
@@ -522,3 +598,4 @@ func (a *App) initializeHandler(c *echo.Context) error {
 
 var _ = json.Marshal
 var _ = fmt.Sprint
+var _ = io.Copy

@@ -8,13 +8,25 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// ImageStore は、この期間に作られた画像の本体を手元のファイルに持つ。
+type imageShard struct {
+	mu sync.RWMutex
+	m  map[ID][]byte
+}
+
+type diskWriteItem struct {
+	gen  uint64
+	path string
+	data []byte
+}
+
+// ImageStore は、この期間に作られた画像の本体を 64 シャードオンメモリ＋非同期ディスクに持つ。
 // 別のリージョンで作られた画像は、最初に要求されたときに持ち主のノードから取ってくる。
 type ImageStore struct {
 	base     string
@@ -25,6 +37,9 @@ type ImageStore struct {
 	flightMu sync.Mutex
 	flights  map[ID]*imageFlight
 	trashSeq atomic.Int64
+	gen      atomic.Uint64
+	shards   [64]imageShard
+	diskCh   chan diskWriteItem
 }
 
 type imageFlight struct {
@@ -36,6 +51,7 @@ func NewImageStore(cfg *Config, pack *Pack) *ImageStore {
 	s := &ImageStore{
 		base: filepath.Join(cfg.DataDir, "images"), cfg: cfg, pack: pack,
 		flights: map[ID]*imageFlight{},
+		diskCh:  make(chan diskWriteItem, 8192),
 		client: &http.Client{
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
@@ -45,11 +61,16 @@ func NewImageStore(cfg *Config, pack *Pack) *ImageStore {
 			},
 		},
 	}
+	for i := range s.shards {
+		s.shards[i].m = make(map[ID][]byte, 64)
+	}
+	s.gen.Store(1)
 	cur := filepath.Join(s.base, "cur")
 	if err := os.MkdirAll(cur, 0o755); err != nil {
 		log.Fatalf("failed to prepare image dir: %v", err)
 	}
 	s.cur.Store(&cur)
+	go s.diskWriter()
 	// 前回の初期化で消しきれなかったものを片付ける
 	if entries, err := os.ReadDir(s.base); err == nil {
 		for _, e := range entries {
@@ -71,6 +92,13 @@ func (s *ImageStore) path(id ID) string {
 
 // Reset は手元の画像を全部捨てる（初期化）。
 func (s *ImageStore) Reset() {
+	s.gen.Add(1)
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.Lock()
+		sh.m = make(map[ID][]byte, 64)
+		sh.mu.Unlock()
+	}
 	cur := *s.cur.Load()
 	trash := filepath.Join(s.base, fmt.Sprintf("trash-%d-%d", time.Now().UnixNano(), s.trashSeq.Add(1)))
 	if err := os.Rename(cur, trash); err != nil && !os.IsNotExist(err) {
@@ -82,19 +110,73 @@ func (s *ImageStore) Reset() {
 	go os.RemoveAll(trash)
 }
 
-func (s *ImageStore) Write(id ID, data []byte) error {
-	path := s.path(id)
-	err := os.WriteFile(path, data, 0o644)
-	if err != nil && os.IsNotExist(err) {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			return err
+func (s *ImageStore) diskWriter() {
+	for item := range s.diskCh {
+		if item.gen != s.gen.Load() {
+			continue
 		}
-		err = os.WriteFile(path, data, 0o644)
+		err := os.WriteFile(item.path, item.data, 0o644)
+		if err != nil && os.IsNotExist(err) {
+			if os.MkdirAll(filepath.Dir(item.path), 0o755) == nil && item.gen == s.gen.Load() {
+				_ = os.WriteFile(item.path, item.data, 0o644)
+			}
+		}
 	}
-	return err
 }
 
-func (s *ImageStore) Remove(id ID) { os.Remove(s.path(id)) }
+func (s *ImageStore) getMem(id ID) ([]byte, bool) {
+	sh := &s.shards[id[0]&63]
+	sh.mu.RLock()
+	b, ok := sh.m[id]
+	sh.mu.RUnlock()
+	return b, ok
+}
+
+func (s *ImageStore) putMem(id ID, cp []byte) {
+	sh := &s.shards[id[0]&63]
+	sh.mu.Lock()
+	sh.m[id] = cp
+	sh.mu.Unlock()
+}
+
+func (s *ImageStore) Write(id ID, data []byte) error {
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	s.putMem(id, cp)
+	select {
+	case s.diskCh <- diskWriteItem{gen: s.gen.Load(), path: s.path(id), data: cp}:
+	default:
+	}
+	return nil
+}
+
+func (s *ImageStore) Remove(id ID) {
+	sh := &s.shards[id[0]&63]
+	sh.mu.Lock()
+	delete(sh.m, id)
+	sh.mu.Unlock()
+	go os.Remove(s.path(id))
+}
+
+// GetBytes は画像のバイト列をオンメモリ優先で返す。手元に無ければディスクまたは origin から取得する。
+func (s *ImageStore) GetBytes(id ID, origin uint8) ([]byte, error) {
+	if b, ok := s.getMem(id); ok {
+		return b, nil
+	}
+	if b, err := os.ReadFile(s.path(id)); err == nil {
+		s.putMem(id, b)
+		return b, nil
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	if err := s.fetch(id, origin); err != nil {
+		return nil, err
+	}
+	if b, ok := s.getMem(id); ok {
+		return b, nil
+	}
+	return os.ReadFile(s.path(id))
+}
 
 // Open は画像のファイルを開く。手元に無ければ origin から取ってくる。
 func (s *ImageStore) Open(id ID, origin uint8) (*os.File, error) {
@@ -199,10 +281,15 @@ func (s *ImageStore) internalHandler() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		if b, ok := s.getMem(id); ok {
+			w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+			w.Write(b)
+			return
+		}
 		if f, err := os.Open(s.path(id)); err == nil {
 			defer f.Close()
 			if st, err := f.Stat(); err == nil {
-				w.Header().Set("Content-Length", fmt.Sprint(st.Size()))
+				w.Header().Set("Content-Length", strconv.FormatInt(st.Size(), 10))
 			}
 			io.Copy(w, f)
 			return
@@ -210,6 +297,11 @@ func (s *ImageStore) internalHandler() http.Handler {
 		e := s.pack.FindImage(id)
 		if e == nil || e.Len == 0 {
 			http.NotFound(w, r)
+			return
+		}
+		if sl, ok := s.pack.SliceImage(e); ok {
+			w.Header().Set("Content-Length", strconv.Itoa(len(sl)))
+			w.Write(sl)
 			return
 		}
 		buf := make([]byte, e.Len)

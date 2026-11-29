@@ -19,11 +19,66 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+type routerBufPool struct {
+	pool sync.Pool
+}
+
+func newRouterBufPool() *routerBufPool {
+	return &routerBufPool{
+		pool: sync.Pool{New: func() any {
+			b := make([]byte, 64<<10)
+			return &b
+		}},
+	}
+}
+
+func (p *routerBufPool) Get() []byte  { return *(p.pool.Get().(*[]byte)) }
+func (p *routerBufPool) Put(b []byte) { p.pool.Put(&b) }
+
+type queuedListener struct {
+	net.Listener
+	ch chan net.Conn
+}
+
+func listenFastAccept(addr string) (net.Listener, error) {
+	rawLn, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	ql := &queuedListener{Listener: rawLn, ch: make(chan net.Conn, 8192)}
+	go func() {
+		runtime.LockOSThread()
+		for {
+			c, err := rawLn.Accept()
+			if err != nil {
+				close(ql.ch)
+				return
+			}
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetNoDelay(true)
+			}
+			ql.ch <- c
+		}
+	}()
+	return ql, nil
+}
+
+func (ql *queuedListener) Accept() (net.Conn, error) {
+	c, ok := <-ql.ch
+	if !ok {
+		return nil, net.ErrClosed
+	}
+	return c, nil
+}
 
 var countryToRegion = map[string]string{
 	"JP": "asia",
@@ -113,30 +168,45 @@ func startDelayedTCPRelay(listenAddr, targetAddr string, oneWayDelay time.Durati
 					_ = tc.SetNoDelay(true)
 				}
 
+				type delayedChunk struct {
+					deliverAt time.Time
+					data      []byte
+				}
 				var wg sync.WaitGroup
 				wg.Add(2)
 				pipeWithDelay := func(dst, src net.Conn, b *tokenBucket) {
 					defer wg.Done()
-					buf := make([]byte, 64*1024)
-					for {
-						n, rerr := src.Read(buf)
-						if n > 0 {
-							chunk := make([]byte, n)
-							copy(chunk, buf[:n])
-							b.waitBytes(n)
-							if oneWayDelay > 0 {
-								time.Sleep(oneWayDelay)
+					q := make(chan delayedChunk, 8192)
+					go func() {
+						defer close(q)
+						buf := make([]byte, 64*1024)
+						for {
+							n, rerr := src.Read(buf)
+							if n > 0 {
+								chunk := make([]byte, n)
+								copy(chunk, buf[:n])
+								b.waitBytes(n)
+								q <- delayedChunk{
+									deliverAt: time.Now().Add(oneWayDelay),
+									data:      chunk,
+								}
 							}
-							if _, werr := dst.Write(chunk); werr != nil {
+							if rerr != nil {
 								return
 							}
 						}
-						if rerr != nil {
-							if tc, ok := dst.(*net.TCPConn); ok {
-								_ = tc.CloseWrite()
-							}
+					}()
+					for item := range q {
+						if wait := time.Until(item.deliverAt); wait > 0 {
+							time.Sleep(wait)
+						}
+						if _, werr := dst.Write(item.data); werr != nil {
+							_ = src.Close()
 							return
 						}
+					}
+					if tc, ok := dst.(*net.TCPConn); ok {
+						_ = tc.CloseWrite()
 					}
 				}
 				go pipeWithDelay(upstreamConn, c, upBucket)
@@ -149,6 +219,7 @@ func startDelayedTCPRelay(listenAddr, targetAddr string, oneWayDelay time.Durati
 }
 
 func main() {
+	debug.SetGCPercent(400)
 	listenAddr := flag.String("listen", "127.0.0.1:18090", "router HTTP listen address")
 	asiaTarget := flag.String("asia", "http://127.0.0.1:18081", "asia1 upstream URL")
 	europeTarget := flag.String("europe", "http://127.0.0.1:18082", "europe1 upstream URL")
@@ -168,13 +239,27 @@ func main() {
 		log.Printf("[router] WAN TCP relay %s -> %s (one-way=%s, bw=%d Mbps)", *wanRelayListen, *wanRelayTarget, *wanOneWayDelay, *wanBandwidthBps/1_000_000)
 	}
 
-	targets := map[string]*url.URL{}
-	for reg, raw := range map[string]string{"asia": *asiaTarget, "europe": *europeTarget, "america": *americaTarget} {
-		u, err := url.Parse(raw)
-		if err != nil {
-			log.Fatalf("invalid upstream URL for %s: %v", reg, err)
+	targets := map[string][]*url.URL{}
+	for reg, rawList := range map[string]string{"asia": *asiaTarget, "europe": *europeTarget, "america": *americaTarget} {
+		for _, raw := range strings.Split(rawList, ",") {
+			raw = strings.TrimSpace(raw)
+			if raw == "" {
+				continue
+			}
+			u, err := url.Parse(raw)
+			if err != nil {
+				log.Fatalf("invalid upstream URL for %s: %v", reg, err)
+			}
+			targets[reg] = append(targets[reg], u)
 		}
-		targets[reg] = u
+	}
+	var rrSeq atomic.Uint64
+	pickTarget := func(reg string) *url.URL {
+		list := targets[reg]
+		if len(list) == 1 {
+			return list[0]
+		}
+		return list[int(rrSeq.Add(1))%len(list)]
 	}
 
 	baseTransport := &http.Transport{
@@ -191,17 +276,20 @@ func main() {
 		}).DialContext,
 	}
 
+	bufPool := newRouterBufPool()
 	stdProxies := map[string]*httputil.ReverseProxy{}
 	sseProxies := map[string]*httputil.ReverseProxy{}
-	for reg, u := range targets {
-		regURL := u
+	for reg := range targets {
+		regionName := reg
 		mkProxy := func(flush time.Duration) *httputil.ReverseProxy {
 			rp := &httputil.ReverseProxy{
 				Director: func(req *http.Request) {
-					req.URL.Scheme = regURL.Scheme
-					req.URL.Host = regURL.Host
+					u := pickTarget(regionName)
+					req.URL.Scheme = u.Scheme
+					req.URL.Host = u.Host
 				},
 				Transport:     baseTransport,
+				BufferPool:    bufPool,
 				FlushInterval: flush,
 				ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 					http.Error(w, `{"error":"bad_gateway"}`, http.StatusServiceUnavailable)
@@ -276,9 +364,13 @@ func main() {
 			r.Header.Get("X-Benchmark-Request-Id") != "" &&
 			r.Header.Get("X-Benchmark-Digest") == "sha256" {
 
-			outReq := r.Clone(r.Context())
-			outReq.URL.Scheme = targets[targetRegion].Scheme
-			outReq.URL.Host = targets[targetRegion].Host
+			u := pickTarget(targetRegion)
+			outReq := new(http.Request)
+			*outReq = *r
+			outURL := *r.URL
+			outURL.Scheme = u.Scheme
+			outURL.Host = u.Host
+			outReq.URL = &outURL
 			outReq.RequestURI = ""
 			resp, err := baseTransport.RoundTrip(outReq)
 			if err != nil {
@@ -289,7 +381,9 @@ func main() {
 
 			if resp.StatusCode == http.StatusOK && resp.Header.Get("Content-Encoding") == "" {
 				h := sha256.New()
-				n, err := io.Copy(h, resp.Body)
+				cb := bufPool.Get()
+				n, err := io.CopyBuffer(h, resp.Body, cb)
+				bufPool.Put(cb)
 				if err != nil {
 					http.Error(w, `{"error":"upstream_read_error"}`, http.StatusBadGateway)
 					return
@@ -329,7 +423,11 @@ func main() {
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
+	ln, err := listenFastAccept(*listenAddr)
+	if err != nil {
+		log.Fatalf("failed to listen on %s: %v", *listenAddr, err)
+	}
 	log.Printf("[router] Official-compatible Router listening on http://%s (asia=%s, europe=%s, america=%s, cross-delay=%s)",
 		*listenAddr, *asiaTarget, *europeTarget, *americaTarget, *crossRegionDelay)
-	log.Fatal(srv.ListenAndServe())
+	log.Fatal(srv.Serve(ln))
 }

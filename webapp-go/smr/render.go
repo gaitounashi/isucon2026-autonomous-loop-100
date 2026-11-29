@@ -3,7 +3,7 @@ package smr
 import (
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
+	"math"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -134,6 +134,13 @@ func cachedSignature(key *[32]byte, imageID ID, exp int64) [32]byte {
 // 署名の期限。過去の画像の署名は sigExp について前もって計算してある（Pack.PostSigs など）。
 // 期限が近づいたら、その時点から24時間後へ切り替える。
 var sigExp atomic.Int64
+var sigExpStr atomic.Pointer[string]
+
+func setSigExp(exp int64) {
+	s := strconv.FormatInt(exp, 10)
+	sigExpStr.Store(&s)
+	sigExp.Store(exp)
+}
 
 const minSigExpRemaining = time.Hour
 
@@ -153,7 +160,15 @@ type renderer struct {
 }
 
 func newRenderer(st *State, b []byte) *renderer {
-	exp := currentImageExp(time.Now())
+	now := time.Now()
+	exp := sigExp.Load()
+	if exp-now.Unix() >= int64(minSigExpRemaining/time.Second) {
+		if sp := sigExpStr.Load(); sp != nil {
+			return &renderer{b: b, exp: exp, expStr: *sp, st: st}
+		}
+	} else {
+		exp = now.Add(imageURLLifetime).Unix()
+	}
 	return &renderer{b: b, exp: exp, expStr: strconv.FormatInt(exp, 10), st: st}
 }
 
@@ -165,15 +180,15 @@ func (r *renderer) signedURL(key *[32]byte, imageID ID, known *[32]byte, knownEx
 	} else {
 		sig = cachedSignature(key, imageID, r.exp)
 	}
+	var enc [43]byte
+	base64.RawURLEncoding.Encode(enc[:], sig[:])
 	b := r.b
 	b = append(b, `"/api/images/`...)
 	b = imageID.appendTo(b)
 	b = append(b, `?exp=`...)
 	b = append(b, r.expStr...)
 	b = append(b, `&sig=`...)
-	n := len(b)
-	b = append(b, make([]byte, 43)...)
-	base64.RawURLEncoding.Encode(b[n:n+43], sig[:])
+	b = append(b, enc[:]...)
 	r.b = append(b, '"')
 }
 
@@ -219,12 +234,23 @@ func (r *renderer) location(kind uint8, hasCoords bool, lat, lon float64, locali
 }
 
 func appendFloat(b []byte, f float64) []byte {
-	// encoding/json と同じ表記
-	v, err := json.Marshal(f)
-	if err != nil {
-		return strconv.AppendFloat(b, f, 'f', -1, 64)
+	if math.IsInf(f, 0) || math.IsNaN(f) {
+		return append(b, "null"...)
 	}
-	return append(b, v...)
+	abs := math.Abs(f)
+	fmtByte := byte('f')
+	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		fmtByte = 'e'
+	}
+	b = strconv.AppendFloat(b, f, fmtByte, -1, 64)
+	if fmtByte == 'e' {
+		n := len(b)
+		if n >= 4 && b[n-4] == 'e' && (b[n-3] == '-' || b[n-3] == '+') && b[n-2] == '0' {
+			b[n-2] = b[n-1]
+			b = b[:n-1]
+		}
+	}
+	return b
 }
 
 func (r *renderer) postTiming(postedAt, deadline int64) {

@@ -27,6 +27,7 @@ type Pack struct {
 	RMIDs       []IDIndex
 	CommentIDs  []IDIndex
 	Strings     []byte
+	ImageData   []byte
 	imageFile   *os.File
 	imageFileSz uint64
 
@@ -120,9 +121,10 @@ func OpenPack(dir string) (*Pack, error) {
 		p.SigExp = exp
 		p.precomputeAllSignatures(exp)
 	}
-	sigExp.Store(p.SigExp)
+	setSigExp(p.SigExp)
 
-	p.imageFile, err = os.Open(filepath.Join(dir, "images.dat"))
+	imgPath := filepath.Join(dir, "images.dat")
+	p.imageFile, err = os.Open(imgPath)
 	if err != nil {
 		return nil, err
 	}
@@ -131,6 +133,11 @@ func OpenPack(dir string) (*Pack, error) {
 		return nil, err
 	}
 	p.imageFileSz = uint64(st.Size())
+	if p.imageFileSz > 0 && p.imageFileSz <= 256<<20 {
+		if data, rerr := os.ReadFile(imgPath); rerr == nil && uint64(len(data)) == p.imageFileSz {
+			p.ImageData = data
+		}
+	}
 	return p, nil
 }
 
@@ -188,9 +195,9 @@ func (p *Pack) precomputeAllSignatures(exp int64) {
 		len(p.Init.Users), len(p.Posts), len(p.RMs), exp, time.Since(start))
 }
 
-// Warm は先頭部分の画像を OS ページキャッシュへ読む。
+// Warm は先頭部分の画像を OS ページキャッシュへ読む（ImageData オンメモリ時は不要）。
 func (p *Pack) Warm(dir string) {
-	if p.imageFile == nil {
+	if len(p.ImageData) > 0 || p.imageFile == nil {
 		return
 	}
 	buf := make([]byte, 1<<20)
@@ -242,8 +249,20 @@ func (p *Pack) FindImage(id ID) *HistImage {
 	return nil
 }
 
+// SliceImage はオンメモリ保持された過去画像のスライスを直接返す（ゼロコピー）。
+func (p *Pack) SliceImage(e *HistImage) ([]byte, bool) {
+	if len(p.ImageData) > 0 && e.Off+uint64(e.Len) <= uint64(len(p.ImageData)) {
+		return p.ImageData[e.Off : e.Off+uint64(e.Len)], true
+	}
+	return nil, false
+}
+
 // ReadImage は過去の画像の本体を buf へ読む。手元のファイルに無ければ false を返す。
 func (p *Pack) ReadImage(e *HistImage, buf []byte) (bool, error) {
+	if sl, ok := p.SliceImage(e); ok {
+		copy(buf[:e.Len], sl)
+		return true, nil
+	}
 	if e.Off+uint64(e.Len) > p.imageFileSz {
 		return false, nil
 	}

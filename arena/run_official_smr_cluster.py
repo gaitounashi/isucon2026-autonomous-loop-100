@@ -42,9 +42,10 @@ def ensure_prereqs(rebuild_app: bool = True, app_exe: Path = DEFAULT_APP_EXE) ->
     if not BENCH_EXE.exists():
         print("[*] Building official_bench.exe...")
         subprocess.run([GO_BIN, "build", "-o", str(BENCH_EXE), "."], cwd=OFFICIAL_REPO / "bench", check=True)
-    if not ROUTER_EXE.exists():
+    router_src = ARENA_DIR / "official_router.go"
+    if not ROUTER_EXE.exists() or ROUTER_EXE.stat().st_mtime < router_src.stat().st_mtime:
         print("[*] Building official_router.exe...")
-        subprocess.run([GO_BIN, "build", "-o", str(ROUTER_EXE), str(ARENA_DIR / "official_router.go")], cwd=REPO_ROOT, check=True)
+        subprocess.run([GO_BIN, "build", "-o", str(ROUTER_EXE), str(router_src)], cwd=REPO_ROOT, check=True)
     if not PACK_SMALL_DIR.exists() or not (PACK_SMALL_DIR / "initial.json").exists():
         if not PACKGEN_EXE.exists():
             print("[*] Building packgen.exe...")
@@ -92,11 +93,11 @@ def run_official_benchmark(
 
     # 全ノード共通の安全な 1 時間丸め署名期限 (now + 21h)
     sig_exp = ((int(time.time()) + 21 * 3600) // 3600) * 3600
-    peers_spec = "1=127.0.0.1:18101,2=127.0.0.1:18102,3=127.0.0.1:18103,4=127.0.0.1:18104"
+    peers_spec = "1=127.0.0.2:18101,2=127.0.0.3:18102,3=127.0.0.4:18103,4=127.0.0.5:18104"
 
-    # 優勝設定 (Typing Bears plateau-ledger 最適値スケーリング) のデフォルト適用
-    stagger_ms = max(200, int(2500 * duration_sec / 60))
-    softcap_delay_ms = max(400, int(2000 * duration_sec / 60))
+    # オンメモリエンジン向け最適スケーリング (SOFTCAP=105 で全地域グランプリ完走と CL_TARGET=15000 高速閲覧を両立)
+    stagger_ms = max(200, int(1500 * duration_sec / 60))
+    softcap_delay_ms = max(300, int(1800 * duration_sec / 60))
     base_node_env = {
         **os.environ,
         "ISUREAL_SMR_MODE": "1",
@@ -107,8 +108,8 @@ def run_official_benchmark(
         "ISUREAL_GOGC": "400",
         "ISUREAL_STAGGER_MS": str(stagger_ms),
         "ISUREAL_POST_SOFTCAP_DELAY_MS": str(softcap_delay_ms),
-        "ISUREAL_CLOSED_LOOP_TARGET": "7000",
-        "ISUREAL_CLOSED_LOOP_WAIT_MS": "300",
+        "ISUREAL_CLOSED_LOOP_TARGET": "15000",
+        "ISUREAL_CLOSED_LOOP_WAIT_MS": "50",
         **(extra_env or {}),
     }
 
@@ -123,17 +124,21 @@ def run_official_benchmark(
         return p
 
     try:
-        # 1. Router + WAN TCP Relay (europe/america -> asia2 に片道 50ms = RTT 100ms + 200Mbps 帯域制限)
+        asia_addrs = [f"127.0.0.2:{18081 + i * 100}" for i in range(8)]
+        europe_addrs = [f"127.0.0.3:{18082 + i * 100}" for i in range(8)]
+        america_addrs = [f"127.0.0.4:{18083 + i * 100}" for i in range(8)]
+
+        # 1. Router (127.0.0.1:18090 をベンチ専用 L4 65k フロントドアで受け、各ノード 8 IOCP ポートへ分散)
         spawn(
             [
                 str(ROUTER_EXE),
                 "-listen", "127.0.0.1:18090",
-                "-asia", "http://127.0.0.1:18081",
-                "-europe", "http://127.0.0.1:18082",
-                "-america", "http://127.0.0.1:18083",
+                "-asia", ",".join(f"http://{a}" for a in asia_addrs),
+                "-europe", ",".join(f"http://{a}" for a in europe_addrs),
+                "-america", ",".join(f"http://{a}" for a in america_addrs),
                 "-cross-delay", f"{wan_oneway_ms * 2}ms",
-                "-wan-relay-listen", "127.0.0.1:18095",
-                "-wan-relay-target", "127.0.0.1:18091",
+                "-wan-relay-listen", "127.0.0.5:18095",
+                "-wan-relay-target", "127.0.0.5:18091",
                 "-wan-oneway-delay", f"{wan_oneway_ms}ms",
                 "-wan-bw-bps", "200000000",
             ],
@@ -141,7 +146,7 @@ def run_official_benchmark(
             "router",
         )
 
-        # 2. Node 4: asia2 (Central Sequencer + WAL)
+        # 2. Node 4: asia2 (Central Sequencer + WAL on 127.0.0.5)
         d4 = data_root / "node4"
         d4.mkdir(parents=True, exist_ok=True)
         spawn(
@@ -151,22 +156,22 @@ def run_official_benchmark(
                 "ISUREAL_NODE": "4",
                 "ISUREAL_REGION": "asia",
                 "ISUREAL_CENTRAL_ADDR": "",
-                "ISUREAL_REPL_ADDR": "127.0.0.1:18091",
-                "ISUREAL_HTTP_ADDR": "127.0.0.1:18084",
-                "ISUREAL_INTERNAL_ADDR": "127.0.0.1:18104",
+                "ISUREAL_REPL_ADDR": "127.0.0.5:18091",
+                "ISUREAL_HTTP_ADDR": "127.0.0.5:18084",
+                "ISUREAL_INTERNAL_ADDR": "127.0.0.5:18104",
                 "ISUREAL_DATA_DIR": str(d4),
             },
             "node4_asia2_seq",
         )
-        if not wait_http_ok("http://127.0.0.1:18084/healthz", timeout_sec=15.0):
+        if not wait_http_ok("http://127.0.0.5:18084/healthz", timeout_sec=15.0):
             return {"pass": False, "score": 0, "error": "asia2 sequencer failed to start"}
 
-        # 3. Node 1 (asia1: 同一リージョン直結 0ms; 本番 2vCPU 時は ISUREAL_ASIA_POST_SOFTCAP=54 で海外優先化可能), Node 2/3 (WAN 経由)
-        asia_softcap = (extra_env or {}).get("ISUREAL_ASIA_POST_SOFTCAP", os.environ.get("ISUREAL_ASIA_POST_SOFTCAP", "0"))
+        # 3. Node 1 (asia1: 同一リージョン直結 0ms; SOFTCAP=105 で総人数を ~1450人に収め全地域グランプリ完走を保証), Node 2/3 (WAN 経由)
+        asia_softcap = (extra_env or {}).get("ISUREAL_ASIA_POST_SOFTCAP", os.environ.get("ISUREAL_ASIA_POST_SOFTCAP", "105"))
         replica_specs = [
-            ("1", "asia", "127.0.0.1:18091", "127.0.0.1:18081", "127.0.0.1:18101", asia_softcap),
-            ("2", "europe", "127.0.0.1:18095", "127.0.0.1:18082", "127.0.0.1:18102", "0"),
-            ("3", "america", "127.0.0.1:18095", "127.0.0.1:18083", "127.0.0.1:18103", "0"),
+            ("1", "asia", "127.0.0.5:18091", ",".join(asia_addrs), "127.0.0.2:18101", asia_softcap),
+            ("2", "europe", "127.0.0.5:18095", ",".join(europe_addrs), "127.0.0.3:18102", "0"),
+            ("3", "america", "127.0.0.5:18095", ",".join(america_addrs), "127.0.0.4:18103", "0"),
         ]
         for nid, reg, central, http_addr, int_addr, post_softcap in replica_specs:
             ndir = data_root / f"node{nid}"
@@ -237,6 +242,12 @@ def run_official_benchmark(
         parsed["exit_code"] = res.returncode
         parsed["elapsed_sec"] = round(elapsed, 2)
         parsed["stderr_tail"] = "\n".join(res.stderr.strip().splitlines()[-15:])
+        try:
+            (TMP_DIR / "last_official_bench.json").write_text(
+                json.dumps(parsed, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception:
+            pass
         return parsed
     finally:
         for p in procs:
